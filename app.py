@@ -5,404 +5,330 @@ import numpy as np
 import plotly.graph_objects as go
 from datetime import datetime
 
-# Configuration de la page Web (plein écran & compatible mobile)
-st.set_page_config(page_title="Radar Thématiques & Flux V23", page_icon="⚡", layout="wide")
-st.title("⚡ Radar des Rotations Thématiques & Prix Réels (US & Europe)")
+# Configuration de la page
+st.set_page_config(page_title="Radar Rotations V25", page_icon="⚡", layout="wide")
 
-# Bouton d'actualisation en haut de la page
-col_btn, col_info = st.columns([1, 3])
-with col_btn:
-    if st.button("🔄 Actualiser les données", use_container_width=True):
+# Optimisation CSS maximale pour écran GSM
+st.markdown("""
+    <style>
+        header[data-testid="stHeader"] {display: none;}
+        .block-container {padding-top: 0.6rem; padding-bottom: 1rem; padding-left: 0.5rem; padding-right: 0.5rem;}
+        h1 {font-size: 1.35rem !important; margin-bottom: 0.1rem !important;}
+        h3 {font-size: 1.1rem !important; margin-top: 0.7rem !important; margin-bottom: 0.3rem !important;}
+        [data-testid="stMetricValue"] {font-size: 1.15rem !important;}
+        [data-testid="stMetricLabel"] {font-size: 0.8rem !important;}
+    </style>
+""", unsafe_allow_html=True)
+
+st.title("⚡ Radar Rotations & Flux (V25)")
+
+# Barre de contrôle GSM
+c1, c2, c3 = st.columns([1.1, 1.3, 1.4])
+with c1:
+    if st.button("🔄 Actualiser", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-with col_info:
-    st.caption(f"Dernière mise à jour : {datetime.now().strftime('%d/%m/%Y à %H:%M:%S')} (Calcul Clôture-à-Clôture • Médiane pure)")
+with c2:
+    mode_gsm = st.toggle("📱 Mode GSM", value=True)
+with c3:
+    top_flop_only = st.toggle("🎯 Top 5 / Flop 5", value=True)
+
+st.caption(f"MàJ : {datetime.now().strftime('%d/%m %H:%M')} • Force Relative vs Indice • RVOL 20j")
 
 # ==============================================================================
-# 0. NIVEAU 0 : BANDEAU D'ALERTE ACTUALITÉS FINANCIÈRES À FORT IMPACT
+# 0. UTILITAIRE FORMATAGE MONTANT FINANCIER ($ / €)
 # ==============================================================================
-@st.cache_data(ttl=300)
-def recuperer_alertes_marche():
-    barometres = ["SPY", "QQQ", "SMH", "GC=F"]
-    mots_cles_critiques = [
-        "fed", "rate", "inflation", "cpi", "jobs", "payroll", "recession", "ecb", "bce",
-        "ai", "nvidia", "openai", "chip", "semiconductor", "tariff", "war", "oil", "crash",
-        "surge", "plunge", "sell-off", "rally", "yield", "treasury", "shutdown", "crisis", "defense"
-    ]
-    alertes = []
-    titres_vus = set()
-    for ticker in barometres:
-        try:
-            news_list = yf.Ticker(ticker).news
-            for item in news_list:
-                contenu = item.get("content", item)
-                titre = contenu.get("title", "")
-                if not titre or titre in titres_vus:
-                    continue
-                titre_lower = titre.lower()
-                score = sum(1 for mot in mots_cles_critiques if mot in titre_lower)
-                if score >= 1:
-                    titres_vus.add(titre)
-                    source = contenu.get("provider", {}).get("displayName", "Marchés") if isinstance(contenu.get("provider"), dict) else contenu.get("publisher", "Marchés")
-                    niveau = "🔴 ALERTE MAJEURE" if score >= 2 else "🟠 INFO CLÉ"
-                    alertes.append({"Priorité": niveau, "Source": source, "Titre (Impact Marchés)": titre, "_score": score})
-        except Exception:
-            continue
-    if not alertes:
-        return pd.DataFrame(columns=["Priorité", "Source", "Titre (Impact Marchés)"])
-    return pd.DataFrame(alertes).sort_values(by="_score", ascending=False).head(5).drop(columns=["_score"])
+def formater_flux(montant):
+    if montant >= 1_000_000_000:
+        return f"{montant / 1_000_000_000:.1f}Md"
+    elif montant >= 1_000_000:
+        return f"{montant / 1_000_000:.0f}M"
+    elif montant >= 1_000:
+        return f"{montant / 1_000:.0f}k"
+    return f"{montant:.0f}"
 
 # ==============================================================================
-# 1. NIVEAU 1 : FLUX GLOBAUX (CLÔTURE À CLÔTURE)
+# 1. NIVEAU 1 : CLIMAT MARCHÉ & BAROMÈTRE OFFENSE VS DÉFENSE
 # ==============================================================================
 @st.cache_data(ttl=300)
-def analyser_flux_globaux():
-    actifs_globaux = {
-        "SPY": "🇺🇸 Actions US (S&P 500)",
-        "EXSA.DE": "🇪🇺 Actions Europe (STOXX 600)",
-        "TLT": "🏛️ Obligations Long Terme (20 ans)",
-        "IEF": "🏛️ Obligations Moyen Terme (7-10 ans)",
-        "GC=F": "🪙 Or Physique (Refuge Ultime)"
-    }
-    data = yf.download(list(actifs_globaux.keys()), period="7d", interval="1h", progress=False)
-    prix = data["Close"].ffill().dropna(axis=1, how="all")
-    vol = data["Volume"].fillna(0)
+def analyser_climat_marche():
+    tickers = ["SPY", "EXSA.DE", "TLT", "GC=F", "XLY", "XLP", "RSP"]
+    data = yf.download(tickers, period="35d", interval="1d", progress=False)
+    prix = data["Close"].ffill().dropna(how="all")
     
-    bilan = []
-    for ticker, nom in actifs_globaux.items():
-        if ticker not in prix.columns:
-            continue
-        serie_p = prix[ticker].dropna()
-        jours = sorted(list(set(serie_p.index.date)))
-        if len(jours) < 2:
-            continue
-            
-        dernier_jour = jours[-1]
-        avant_dernier = jours[-2]
-        if len(serie_p[serie_p.index.date == dernier_jour]) < 2 and len(jours) >= 3:
-            dernier_jour = jours[-2]
-            avant_dernier = jours[-3]
-            
-        cloture_j = serie_p[serie_p.index.date == dernier_jour].iloc[-1]
-        cloture_veille = serie_p[serie_p.index.date == avant_dernier].iloc[-1]
-        
-        p_jour = round(((cloture_j / cloture_veille) - 1) * 100, 2)
-        p_5j = round(((cloture_j / serie_p.iloc[0]) - 1) * 100, 2)
-        
-        if ticker in vol.columns:
-            v_serie = vol[ticker]
-            vol_auj = v_serie[v_serie.index.date == dernier_jour].sum()
-            vol_prec = v_serie[v_serie.index.date < dernier_jour]
-            nb_jours_prec = max(1, len(np.unique(vol_prec.index.date)))
-            vol_moy = vol_prec.sum() / nb_jours_prec
-            var_vol = round(((vol_auj - vol_moy) / vol_moy) * 100, 0) if vol_moy > 0 else 0
-        else:
-            var_vol = 0
-            
-        bilan.append({
-            "Classe d'Actifs": nom,
-            "Code": ticker,
-            "Variation Jour (%)": p_jour,
-            "Sur 5 Jours (%)": p_5j,
-            "Volume Jour J": f"{'+' if var_vol >= 0 else ''}{int(var_vol)}%"
-        })
-        
-    df_global = pd.DataFrame(bilan)
-    perf_actions = df_global[df_global["Code"].isin(["SPY", "EXSA.DE"])]["Variation Jour (%)"].mean()
-    perf_refuges = df_global[df_global["Code"].isin(["TLT", "IEF", "GC=F"])]["Variation Jour (%)"].mean()
+    def var_pct(t, nb_jours):
+        if t not in prix.columns:
+            return 0.0
+        s = prix[t].dropna()
+        if len(s) <= nb_jours:
+            return 0.0
+        return round(((s.iloc[-1] / s.iloc[-(nb_jours + 1)]) - 1) * 100, 2)
+
+    spy_1j, spy_5j = var_pct("SPY", 1), var_pct("SPY", 5)
+    eu_1j, eu_5j = var_pct("EXSA.DE", 1), var_pct("EXSA.DE", 5)
+    or_1j, or_5j = var_pct("GC=F", 1), var_pct("GC=F", 5)
+    tlt_1j = var_pct("TLT", 1)
     
-    if perf_actions > 0.25 and perf_actions > perf_refuges:
-        regime = "🟢 ENTRÉE DE CAPITAUX VERS LES ACTIONS (Appétit pour le risque)"
-        explication = "Les investisseurs achètent les marchés actions et délaissent les valeurs refuges."
-    elif perf_refuges > 0.25 and perf_actions < -0.25:
-        regime = "🚨 FUITE DES CAPITAUX HORS DES ACTIONS (Mode Refuge / Risk-Off)"
-        explication = "L'argent quitte la bourse pour se réfugier dans les obligations d'État et/ou l'Or."
-    elif perf_actions < -0.3 and perf_refuges < -0.3:
-        regime = "⚠️ FUITE GÉNÉRALE VERS LE CASH (Liquidités)"
-        explication = "Actions et obligations baissent ensemble : les gros acteurs conservent du cash."
+    # Ratios professionnels : Offense vs Défense (XLY/XLP) & Largeur (RSP/SPY)
+    offense_1j = round(var_pct("XLY", 1) - var_pct("XLP", 1), 2)
+    offense_5j = round(var_pct("XLY", 5) - var_pct("XLP", 5), 2)
+    largeur_5j = round(var_pct("RSP", 5) - spy_5j, 2)
+    
+    if offense_5j > 0.4 and spy_1j >= -0.3:
+        verdict = "🟢 OFFENSIF (Privilégier Tech, Cycliques, Croissance)"
+    elif offense_5j < -0.4 or (or_1j > 0.5 and spy_1j < -0.5):
+        verdict = "🛡️ DÉFENSIF (Privilégier Santé, Alimentation, Or, Dividendes)"
     else:
-        regime = "🟡 ÉQUILIBRE INTER-MARCHÉS (Rotation interne uniquement)"
-        explication = "Pas de fuite massive hors de la bourse ; les capitaux tournent simplement d'une thématique à l'autre."
+        verdict = "🟡 ROTATION SÉLECTIVE (Cibler uniquement les leaders en Force Relative)"
         
-    return df_global, regime, explication
+    metrics = {
+        "spy_1j": spy_1j, "spy_5j": spy_5j,
+        "eu_1j": eu_1j, "eu_5j": eu_5j,
+        "or_1j": or_1j, "or_5j": or_5j,
+        "offense_1j": offense_1j, "offense_5j": offense_5j,
+        "largeur_5j": largeur_5j
+    }
+    return verdict, metrics
 
 # ==============================================================================
-# 2. NIVEAU 2 : VRAIE VARIATION CLÔTURE-À-CLÔTURE + MÉDIANE + 3 COULEURS
+# 2. NIVEAU 2 : FORCE RELATIVE (1J / 5J / 20J) & RVOL 20J PAR THÉMATIQUE
 # ==============================================================================
 @st.cache_data(ttl=300)
-def detecter_rotation_et_prix_v23(themes_dict, titre_zone, tickers_exclus_ref=None):
-    if tickers_exclus_ref is None:
-        tickers_exclus_ref = []
-        
-    tickers = list(themes_dict.keys())
-    data = yf.download(tickers, period="10d", interval="1h", progress=False)
+def analyser_secteurs_v25(themes_dict, benchmark_ticker, devise, titre_zone, gsm=True, top_flop=True):
+    tous_tickers = list(themes_dict.keys()) + [benchmark_ticker]
+    data = yf.download(tous_tickers, period="35d", interval="1d", progress=False)
     prix = data["Close"].ffill().dropna(axis=1, how="all")
     vol = data["Volume"].fillna(0)
     
-    jours_dispos = sorted(list(set(prix.dropna(how="all").index.date)))
-    if len(prix[prix.index.date == jours_dispos[-1]]) < 2:
-        jours_dispos = jours_dispos[:-1]
+    if benchmark_ticker not in prix.columns:
+        return pd.DataFrame(), go.Figure(), []
         
-    jour_j = jours_dispos[-1]
-    jour_m1 = jours_dispos[-2]
-    jour_m2 = jours_dispos[-3]
-    jour_m3 = jours_dispos[-4]
-    jour_m4 = jours_dispos[-5]
+    s_bench = prix[benchmark_ticker].dropna()
+    bench_1j = ((s_bench.iloc[-1] / s_bench.iloc[-2]) - 1) * 100
+    bench_5j = ((s_bench.iloc[-1] / s_bench.iloc[-6]) - 1) * 100 if len(s_bench) >= 6 else 0
+    bench_20j = ((s_bench.iloc[-1] / s_bench.iloc[-21]) - 1) * 100 if len(s_bench) >= 21 else 0
     
-    def perf_cloture_a_cloture(date_cible, date_veille):
-        brutes = {}
-        for t in tickers:
-            if t not in prix.columns:
-                continue
-            s = prix[t].dropna()
-            s_cible = s[s.index.date == date_cible]
-            s_veille = s[s.index.date == date_veille]
-            if len(s_cible) >= 1 and len(s_veille) >= 1:
-                brutes[t] = ((s_cible.iloc[-1] / s_veille.iloc[-1]) - 1) * 100
-                
-        valeurs_ref = [val for t, val in brutes.items() if t not in tickers_exclus_ref]
-        ref_mediane = np.median(valeurs_ref) if valeurs_ref else 0
-        
-        ecarts = {t: round(val - ref_mediane, 2) for t, val in brutes.items()}
-        brutes_arrondies = {t: round(val, 2) for t, val in brutes.items()}
-        return ecarts, brutes_arrondies
-        
-    ecarts_j, brutes_j = perf_cloture_a_cloture(jour_j, jour_m1)
-    ecarts_m1, brutes_m1 = perf_cloture_a_cloture(jour_m1, jour_m2)
-    ecarts_m2, brutes_m2 = perf_cloture_a_cloture(jour_m2, jour_m3)
-    ecarts_m3, brutes_m3 = perf_cloture_a_cloture(jour_m3, jour_m4)
-    
-    pics_volume = {}
-    for t in tickers:
-        if t in vol.columns:
-            v_s = vol[t]
-            v_auj = v_s[v_s.index.date == jour_j].sum()
-            masque_prec = np.isin(v_s.index.date, [jour_m1, jour_m2, jour_m3])
-            v_prec = v_s[masque_prec].sum() / 3.0
-            pics_volume[t] = round(((v_auj - v_prec) / v_prec) * 100, 0) if v_prec > 0 else 0
-        else:
-            pics_volume[t] = 0
-            
     resultats = []
-    for t, e_j in ecarts_j.items():
-        if t not in ecarts_m1 or t not in ecarts_m2 or t not in ecarts_m3:
+    for t, nom in themes_dict.items():
+        if t not in prix.columns:
             continue
-        nom = themes_dict[t]
-        prix_reel_j = brutes_j[t]
-        prix_cumul_3j = round(brutes_m3[t] + brutes_m2[t] + brutes_m1[t], 2)
-        
-        cumul_1j_m3 = round(ecarts_m3[t], 2)
-        cumul_2j_m2 = round(cumul_1j_m3 + ecarts_m2[t], 2)
-        cumul_3j_hier = round(cumul_2j_m2 + ecarts_m1[t], 2)
-        
-        if e_j > 0.15 and prix_reel_j > 0:
-            statut = "🟢 VRAIE HAUSSE + FLUX ENTRANT"
-            priorite = 1
-        elif e_j > 0.15 and prix_reel_j <= 0:
-            statut = "🟠 RÉSISTANCE RELATIVE (Prix en baisse)"
-            priorite = 2
-        elif e_j < -0.15 and prix_reel_j > 0:
-            statut = "🟡 HAUSSE MOLLE (Sous-performe)"
-            priorite = 3
-        elif e_j < -0.15 and prix_reel_j <= 0:
-            statut = "🔴 CHUTE RÉELLE + FUITE"
-            priorite = 5
-        else:
-            statut = "⚪ NEUTRE"
-            priorite = 4
+        s = prix[t].dropna()
+        if len(s) < 21:
+            continue
             
+        p_1j = ((s.iloc[-1] / s.iloc[-2]) - 1) * 100
+        p_5j = ((s.iloc[-1] / s.iloc[-6]) - 1) * 100
+        p_20j = ((s.iloc[-1] / s.iloc[-21]) - 1) * 100
+        
+        # Force Relative = Performance du secteur MOINS performance de l'indice
+        fr_1j = round(p_1j - bench_1j, 2)
+        fr_5j = round(p_5j - bench_5j, 2)
+        fr_20j = round(p_20j - bench_20j, 2)
+        
+        # Flux financier réel ($) & RVOL sur 20 jours
+        if t in vol.columns:
+            v_s = vol[t].reindex(s.index).fillna(0)
+            flux_serie = s * v_s
+            flux_auj = flux_serie.iloc[-1]
+            flux_moy_20j = flux_serie.iloc[-21:-1].mean()
+            rvol = round(flux_auj / flux_moy_20j, 1) if flux_moy_20j > 0 else 1.0
+        else:
+            flux_auj, rvol = 0, 1.0
+            
+        # Diagnostic automatique de rotation
+        if fr_1j > 0.2 and fr_5j > 0.3 and p_1j > 0:
+            signal = "🟢 Leader"
+        elif fr_1j > 0.3 and fr_5j > 0 and fr_20j < 0:
+            signal = "⚡ Réveil rapide"
+        elif fr_1j > 0.2 and p_1j <= 0:
+            signal = "🟠 Résistance"
+        elif fr_1j < -0.2 and fr_5j < -0.3:
+            signal = "🔴 Fuite"
+        else:
+            signal = "⚪ Neutre"
+            
+        flux_texte = f"{formater_flux(flux_auj)}{devise} ({rvol}x)"
+        
         resultats.append({
-            "Thématique": nom,
+            "Thème": nom,
             "ETF": t,
-            "Corrélation Flux / Prix": statut,
-            "Rotation Jour (%)": e_j,
-            "Prix Réel Jour (%)": prix_reel_j,
-            "Prix Réel 3j (%)": prix_cumul_3j,
-            "Cumul Rot. 3j (%)": cumul_3j_hier,
-            "Volume": f"{'+' if pics_volume[t] >= 0 else ''}{int(pics_volume[t])}%",
-            "_j3": cumul_1j_m3,
-            "_j2": cumul_2j_m2,
-            "_hier": cumul_3j_hier,
-            "_priorite": priorite
+            "Signal": signal,
+            "FR 1j": fr_1j,
+            "FR 5j": fr_5j,
+            "FR 20j": fr_20j,
+            "Prix 1j": round(p_1j, 2),
+            "Flux (RVOL)": flux_texte,
+            "_rvol": rvol
         })
         
-    df = pd.DataFrame(resultats).sort_values(by=["_priorite", "Rotation Jour (%)"], ascending=[True, False])
-    df_graph = df.sort_values(by="Rotation Jour (%)", ascending=True)
+    df = pd.DataFrame(resultats).sort_values(by=["FR 5j", "FR 1j"], ascending=[False, False])
     
-    # 3 couleurs : Vert (Vraie hausse), Orange (Résistance relative), Rouge (Sous-performance)
-    couleurs_jour = [
-        "#00e676" if (rot >= 0 and pr > 0) else ("#ff9100" if rot >= 0 else "#ff1744")
-        for rot, pr in zip(df_graph["Rotation Jour (%)"], df_graph["Prix Réel Jour (%)"])
+    # Top 3 opportunités du moment
+    leaders = df[(df["FR 5j"] > 0) & (df["FR 1j"] > 0)].head(3)["Thème"].tolist()
+    
+    # Filtrage Top 5 / Flop 5 pour lisibilité GSM
+    if top_flop and len(df) > 10:
+        df_affiche = pd.concat([df.head(5), df.tail(5)]).drop_duplicates()
+    else:
+        df_affiche = df
+        
+    df_graph = df_affiche.sort_values(by="FR 5j", ascending=True)
+    
+    couleurs_5j = [
+        "#00e676" if (f5 > 0 and f1 > 0) else ("#ff9100" if f5 > 0 else "#ff1744")
+        for f5, f1 in zip(df_graph["FR 5j"], df_graph["FR 1j"])
     ]
     
-    etiquettes_jour = [
-        f" {rot:+.2f}% (Prix: {pr:+.2f}%)" if rot >= 0 else f"{rot:+.2f}% (Prix: {pr:+.2f}%) "
-        for rot, pr in zip(df_graph["Rotation Jour (%)"], df_graph["Prix Réel Jour (%)"])
-    ]
-    
-    etiquettes_hier = [
-        f" {rot3:+.2f}% (3j: {pr3:+.2f}%)" if rot3 >= 0 else f"{rot3:+.2f}% (3j: {pr3:+.2f}%) "
-        for rot3, pr3 in zip(df_graph["_hier"], df_graph["Prix Réel 3j (%)"])
+    etiquettes = [
+        f" {f5:+.1f}% (1j:{f1:+.1f}%)" if f5 >= 0 else f"{f5:+.1f}% (1j:{f1:+.1f}%) "
+        for f5, f1 in zip(df_graph["FR 5j"], df_graph["FR 1j"])
     ]
     
     fig = go.Figure()
     fig.add_trace(go.Bar(
-        y=df_graph["Thématique"], x=df_graph["Rotation Jour (%)"],
-        name=f"4. Aujourd'hui ({jour_j.strftime('%d/%m')}) : Vert=Hausse | Orange=Résistance | Rouge=Baisse",
-        orientation="h", marker_color=couleurs_jour,
-        text=etiquettes_jour, textposition="outside", cliponaxis=False
+        y=df_graph["Thème"], x=df_graph["FR 5j"],
+        name="Force Rel. 5j (vs Indice)",
+        orientation="h", marker_color=couleurs_5j,
+        text=etiquettes, textposition="outside", cliponaxis=False
     ))
     fig.add_trace(go.Bar(
-        y=df_graph["Thématique"], x=df_graph["_hier"],
-        name=f"3. Cumul 3j jusqu'à Hier ({jour_m1.strftime('%d/%m')}) : Rot (Prix 3j)",
-        orientation="h", marker_color="#b0bec5",
-        text=etiquettes_hier, textposition="outside", cliponaxis=False
-    ))
-    fig.add_trace(go.Bar(
-        y=df_graph["Thématique"], x=df_graph["_j2"],
-        name=f"2. Cumul jusqu'à J-2 ({jour_m2.strftime('%d/%m')})",
+        y=df_graph["Thème"], x=df_graph["FR 20j"],
+        name="Force Rel. 20j (Tendance)",
         orientation="h", marker_color="#78909c"
     ))
-    fig.add_trace(go.Bar(
-        y=df_graph["Thématique"], x=df_graph["_j3"],
-        name=f"1. Rotation J-3 ({jour_m3.strftime('%d/%m')})",
-        orientation="h", marker_color="#455a64"
-    ))
     
-    fig.add_vline(x=0, line_color="white", line_width=2)
-    hauteur_dynamique = max(850, len(df_graph) * 58)
+    fig.add_vline(x=0, line_color="white", line_width=1.5)
+    
+    hauteur = max(320, len(df_graph) * (38 if gsm else 46))
     fig.update_layout(
-        title=f"{titre_zone} — Clôture-à-Clôture & Médiane Pure ({jour_j.strftime('%d/%m')})",
-        barmode="group", bargap=0.25, bargroupgap=0.05,
-        xaxis_title="⬅️ Sous la médiane   |   0% (Médiane Actions)   |   Au-dessus de la médiane ➡️",
-        yaxis_title="", height=hauteur_dynamique, template="plotly_dark",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, traceorder="reversed"),
-        margin=dict(l=10, r=155, t=80, b=30)
+        title=dict(text=f"{titre_zone} — Force Relative vs Indice", font=dict(size=13 if gsm else 16)),
+        barmode="group", bargap=0.22, bargroupgap=0.05,
+        xaxis_title="⬅️ Moins bien que l'indice | 0% | Bat l'indice ➡️",
+        yaxis_title="", height=hauteur, template="plotly_dark",
+        font=dict(size=11 if gsm else 13),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=10)),
+        margin=dict(l=5, r=95 if gsm else 130, t=60, b=25)
     )
-    colonnes_finales = ["Thématique", "ETF", "Corrélation Flux / Prix", "Rotation Jour (%)", "Prix Réel Jour (%)", "Prix Réel 3j (%)", "Cumul Rot. 3j (%)", "Volume"]
-    return df[colonnes_finales], fig
+    
+    if gsm:
+        cols = ["Thème", "FR 1j", "FR 5j", "Flux (RVOL)"]
+    else:
+        cols = ["Thème", "ETF", "Signal", "Prix 1j", "FR 1j", "FR 5j", "FR 20j", "Flux (RVOL)"]
+        
+    return df_affiche[cols], fig, leaders
 
 # ==============================================================================
-# 3. NIVEAU 3 : TOP 5 ACTIONS LEADERS THÉMATIQUES (CLÔTURE À CLÔTURE)
+# 3. TOP 5 ACTIONS LEADERS (MOMENTUM + RVOL > 1.2x)
 # ==============================================================================
 @st.cache_data(ttl=300)
-def top5_actions_rapide():
+def top5_actions_v25():
     univers = {
-        "NVDA": ("Nvidia", "Semi-conducteurs (US)"), "AVGO": ("Broadcom", "Semi-conducteurs (US)"),
-        "PLTR": ("Palantir", "IA & Défense (US)"), "CRWD": ("CrowdStrike", "Cybersécurité (US)"),
-        "LMT": ("Lockheed Martin", "Défense (US)"), "RTX": ("RTX Corp", "Défense (US)"),
-        "CCJ": ("Cameco", "Uranium (US)"), "FCX": ("Freeport-McMoRan", "Cuivre (US)"),
-        "NEM": ("Newmont", "Mines d'Or (US)"), "ALB": ("Albemarle", "Lithium (US)"),
-        "LLY": ("Eli Lilly", "Biotech/Pharma (US)"), "XOM": ("Exxon Mobil", "Pétrole & Gaz (US)"),
-        "SLB": ("SLB", "Services Pétroliers (US)"), "COIN": ("Coinbase", "Crypto (US)"),
-        "ASML.AS": ("ASML", "Semi-conducteurs (EU)"), "RHM.DE": ("Rheinmetall", "Défense (EU)"),
-        "HO.PA": ("Thales", "Défense (EU)"), "SAF.PA": ("Safran", "Aéro/Défense (EU)"),
-        "MC.PA": ("LVMH", "Luxe (EU)"), "RMS.PA": ("Hermès", "Luxe (EU)"),
-        "SAP.DE": ("SAP", "Logiciels (EU)"), "SU.PA": ("Schneider", "Électrification (EU)"),
-        "TTE.PA": ("TotalEnergies", "Énergie (EU)"), "SAN.PA": ("Sanofi", "Santé (EU)"),
-        "AIR.PA": ("Airbus", "Aéronautique (EU)"), "AI.PA": ("Air Liquide", "Chimie/Hydrogène (EU)")
+        "NVDA": ("Nvidia", "Semi US"), "AVGO": ("Broadcom", "Semi US"),
+        "PLTR": ("Palantir", "IA/Déf US"), "CRWD": ("CrowdStrike", "Cyber US"),
+        "LMT": ("Lockheed", "Défense US"), "RTX": ("RTX Corp", "Défense US"),
+        "CCJ": ("Cameco", "Uranium US"), "FCX": ("Freeport", "Cuivre US"),
+        "NEM": ("Newmont", "Or US"), "LLY": ("Eli Lilly", "Pharma US"),
+        "XOM": ("Exxon", "Pétrole US"), "COIN": ("Coinbase", "Crypto US"),
+        "ASML.AS": ("ASML", "Semi EU"), "RHM.DE": ("Rheinmetall", "Défense EU"),
+        "HO.PA": ("Thales", "Défense EU"), "SAF.PA": ("Safran", "Défense EU"),
+        "MC.PA": ("LVMH", "Luxe EU"), "SAP.DE": ("SAP", "Logiciels EU"),
+        "SU.PA": ("Schneider", "Élec EU"), "TTE.PA": ("TotalEnergies", "Énergie EU"),
+        "SAN.PA": ("Sanofi", "Santé EU"), "AIR.PA": ("Airbus", "Aéro EU")
     }
-    data = yf.download(list(univers.keys()), period="7d", interval="1h", progress=False)
+    data = yf.download(list(univers.keys()), period="25d", interval="1d", progress=False)
     prix = data["Close"].ffill().dropna(axis=1, how="all")
     vol = data["Volume"].fillna(0)
     
     candidats = []
-    for ticker, (nom, sec) in univers.items():
-        if ticker not in prix.columns:
+    for t, (nom, sec) in univers.items():
+        if t not in prix.columns:
             continue
-        p = prix[ticker].dropna()
-        jours = sorted(list(set(p.index.date)))
-        if len(jours) < 2:
+        s = prix[t].dropna()
+        if len(s) < 21:
             continue
-        dernier_jour = jours[-1]
-        avant_dernier = jours[-2]
-        if len(p[p.index.date == dernier_jour]) < 2 and len(jours) >= 3:
-            dernier_jour = jours[-2]
-            avant_dernier = jours[-3]
-            
-        cloture_j = p[p.index.date == dernier_jour].iloc[-1]
-        cloture_veille = p[p.index.date == avant_dernier].iloc[-1]
-        perf_jour = round(((cloture_j / cloture_veille) - 1) * 100, 2)
+        p_1j = round(((s.iloc[-1] / s.iloc[-2]) - 1) * 100, 2)
+        p_5j = round(((s.iloc[-1] / s.iloc[-6]) - 1) * 100, 2)
         
-        if ticker in vol.columns:
-            v_serie = vol[ticker]
-            vol_jour = v_serie[v_serie.index.date == dernier_jour].sum()
-            vol_hist = v_serie[v_serie.index.date < dernier_jour]
-            nb_jours = max(1, len(np.unique(vol_hist.index.date)))
-            vol_moy = vol_hist.sum() / nb_jours
-            afflux_vol = round(((vol_jour - vol_moy) / vol_moy) * 100, 0) if vol_moy > 0 else 0
+        if t in vol.columns:
+            v_s = vol[t].reindex(s.index).fillna(0)
+            v_moy = v_s.iloc[-21:-1].mean()
+            rvol = round(v_s.iloc[-1] / v_moy, 1) if v_moy > 0 else 1.0
         else:
-            afflux_vol = 0
+            rvol = 1.0
             
-        if perf_jour > 0 and afflux_vol > 5:
+        if p_1j > 0 and p_5j > 0:
             candidats.append({
-                "Action": nom, "Code": ticker, "Thématique": sec,
-                "Hausse Jour J": f"+{perf_jour}%",
-                "Afflux Volume": f"+{int(afflux_vol)}%",
-                "_score": afflux_vol
+                "Action": nom, "Thème": sec,
+                "1j": f"+{p_1j}%", "5j": f"+{p_5j}%",
+                "RVOL": f"{rvol}x", "_score": p_5j * rvol
             })
     if not candidats:
-        return pd.DataFrame(columns=["Action", "Code", "Thématique", "Hausse Jour J", "Afflux Volume"])
+        return pd.DataFrame(columns=["Action", "Thème", "1j", "5j", "RVOL"])
     return pd.DataFrame(candidats).sort_values(by="_score", ascending=False).head(5).drop(columns=["_score"])
 
 # ==============================================================================
-# 4. AFFICHAGE DANS L'APPLICATION WEB STREAMLIT CLOUD
+# 4. AFFICHAGE DE L'INTERFACE GSM & PC
 # ==============================================================================
-with st.spinner("Chargement des 34 thématiques US & Europe et calcul Clôture-à-Clôture..."):
-    df_alertes = recuperer_alertes_marche()
-    df_global, regime_global, explication_global = analyser_flux_globaux()
+with st.spinner("Analyse des forces relatives..."):
+    verdict, m = analyser_climat_marche()
     
-    # 18 ETF Thématiques complets — États-Unis
     thematiques_us = {
-        "SMH": "🔌 Semi-conducteurs", "IGV": "💻 Logiciels & Cloud", "BOTZ": "🤖 Robotique & IA",
-        "CIBR": "🛡️ Cybersécurité", "ITA": "🚀 Défense & Aéro", "URA": "☢️ Uranium & Nucléaire",
-        "ICLN": "☀️ Énergies Propres", "OIH": "🛢️ Services Pétroliers", "GDX": "🪙 Mines d'Or",
-        "SIL": "🥈 Mines d'Argent", "COPX": "🧱 Cuivre & Mineurs", "LIT": "🔋 Lithium & Batteries",
-        "REMX": "🧲 Terres Rares", "MOO": "🌾 Agroalimentaire", "XBI": "🧬 Biotechnologies",
-        "IWM": "🏭 Small Caps (Russell)", "SCHD": "💰 Dividendes (Défensif)", "IBIT": "₿ Bitcoin Spot"
+        "SMH": "🔌 Semi-cond.", "IGV": "💻 Logiciels", "BOTZ": "🤖 Robotique/IA",
+        "CIBR": "🛡️ Cybersécurité", "ITA": "🚀 Défense US", "URA": "☢️ Uranium",
+        "ICLN": "☀️ Clean Energy", "OIH": "🛢️ Pétrole Serv.", "GDX": "🪙 Mines d'Or",
+        "SIL": "🥈 Mines Argent", "COPX": "🧱 Cuivre", "LIT": "🔋 Lithium",
+        "REMX": "🧲 Terres Rares", "MOO": "🌾 Agroalim.", "XBI": "🧬 Biotech",
+        "IWM": "🏭 Small Caps", "SCHD": "💰 Dividendes", "IBIT": "₿ Bitcoin"
     }
     
-    # 16 ETF Thématiques & Niches complets — Europe (Xetra / Euronext)
     thematiques_europe = {
-        "DFNS.DE": "🚀 Défense Européenne", "EXV3.DE": "🔌 Tech & Semi-conducteurs", "LUXE.PA": "👜 Luxe Européen",
-        "IQQH.DE": "☀️ Transition & Clean Energy", "EXV4.DE": "🧬 Santé & Pharma", "EXV5.DE": "🚗 Auto & Électrique",
-        "EXV1.DE": "🏦 Banques Européennes", "EXH5.DE": "☂️ Assurances Européennes", "EXH4.DE": "⚙️ Industrie & Aéro",
-        "EXV6.DE": "⛏️ Matières Premières", "EXV7.DE": "🧪 Chimie & Gaz Industriels", "EXV8.DE": "🏗️ Construction & Infras",
-        "EXH1.DE": "🛢️ Pétrole & Gaz", "EXH3.DE": "🍷 Alimentation & Boissons", "EXH9.DE": "⚡ Électricité & Réseaux",
-        "EXI5.DE": "🏢 Immobilier Européen"
+        "DFNS.DE": "🚀 Défense EU", "EXV3.DE": "🔌 Tech/Semi EU", "LUXE.PA": "👜 Luxe EU",
+        "IQQH.DE": "☀️ Clean EU", "EXV4.DE": "🧬 Santé EU", "EXV5.DE": "🚗 Auto/Élec EU",
+        "EXV1.DE": "🏦 Banques EU", "EXH5.DE": "☂️ Assurances EU", "EXH4.DE": "⚙️ Industrie EU",
+        "EXV6.DE": "⛏️ Matières 1ères", "EXV7.DE": "🧪 Chimie EU", "EXV8.DE": "🏗️ Construction",
+        "EXH1.DE": "🛢️ Pétrole/Gaz EU", "EXH3.DE": "🍷 Alimentation", "EXH9.DE": "⚡ Électricité EU",
+        "EXI5.DE": "🏢 Immobilier EU"
     }
     
-    df_us, fig_us = detecter_rotation_et_prix_v23(thematiques_us, "🇺🇸 ÉTATS-UNIS (18 Thèmes)", tickers_exclus_ref=["IBIT"])
-    df_eu, fig_eu = detecter_rotation_et_prix_v23(thematiques_europe, "🇪🇺 EUROPE (16 Thèmes)")
-    df_top5 = top5_actions_rapide()
+    df_us, fig_us, leaders_us = analyser_secteurs_v25(thematiques_us, "SPY", "$", "🇺🇸 US vs S&P 500", gsm=mode_gsm, top_flop=top_flop_only)
+    df_eu, fig_eu, leaders_eu = analyser_secteurs_v25(thematiques_europe, "EXSA.DE", "€", "🇪🇺 EU vs STOXX 600", gsm=mode_gsm, top_flop=top_flop_only)
+    df_top5 = top5_actions_v25()
 
-# 1. Alertes
-st.subheader("🚨 Alertes Actualités Financières à Fort Impact")
-if not df_alertes.empty:
-    st.dataframe(df_alertes, use_container_width=True, hide_index=True)
-else:
-    st.info("Aucune alerte majeure détectée dans le flux immédiat.")
+# Bloc 1 : Diagnostic immédiat (Cartes adaptées GSM)
+st.info(f"**{verdict}**")
 
-# 2. Flux Globaux
-st.subheader("🌐 Flux Globaux (Clôture-à-Clôture)")
-st.info(f"**{regime_global}** — {explication_global}")
-st.dataframe(df_global.drop(columns=["Code"]), use_container_width=True, hide_index=True)
+col_a, col_b, col_c, col_d = st.columns(4)
+col_a.metric("🇺🇸 S&P 500", f"{m['spy_1j']:+.2f}%", f"5j: {m['spy_5j']:+.2f}%")
+col_b.metric("🇪🇺 STOXX 600", f"{m['eu_1j']:+.2f}%", f"5j: {m['eu_5j']:+.2f}%")
+col_c.metric("⚔️ Off/Déf (5j)", f"{m['offense_5j']:+.2f}%", f"1j: {m['offense_1j']:+.2f}%")
+col_d.metric("🪙 Or", f"{m['or_1j']:+.2f}%", f"5j: {m['or_5j']:+.2f}%")
 
-# 3. Graphiques & Tableaux par zone (Onglets adaptés au mobile et PC)
-st.subheader("🎯 Corrélation Rotation (Médiane pure) & Prix Réels (J-3 ➔ J-2 ➔ Hier ➔ Aujourd'hui)")
-tab_us, tab_eu, tab_actions = st.tabs(["🇺🇸 Thématiques US (18)", "🇪🇺 Thématiques Europe (16)", "🏦 Top 5 Leaders Thématiques"])
+# Synthèse textuelle des leaders actuels
+if leaders_us or leaders_eu:
+    st.success(f"🎯 **Secteurs en tête :** 🇺🇸 {', '.join(leaders_us) if leaders_us else 'Aucun'} | 🇪🇺 {', '.join(leaders_eu) if leaders_eu else 'Aucun'}")
+
+# Bloc 2 : Onglets tactiles
+tab_us, tab_eu, tab_actions, tab_guide = st.tabs(["🇺🇸 US", "🇪🇺 Europe", "🏦 Top 5", "ℹ️ Lecture"])
+config_plotly = {"staticPlot": mode_gsm, "displayModeBar": not mode_gsm}
 
 with tab_us:
-    st.plotly_chart(fig_us, use_container_width=True)
+    st.plotly_chart(fig_us, use_container_width=True, config=config_plotly)
     st.dataframe(df_us, use_container_width=True, hide_index=True)
 
 with tab_eu:
-    st.plotly_chart(fig_eu, use_container_width=True)
+    st.plotly_chart(fig_eu, use_container_width=True, config=config_plotly)
     st.dataframe(df_eu, use_container_width=True, hide_index=True)
 
 with tab_actions:
-    st.markdown("**Actions thématiques enregistrant les plus gros afflux acheteurs aujourd'hui :**")
     if not df_top5.empty:
         st.dataframe(df_top5, use_container_width=True, hide_index=True)
     else:
-        st.write("Aucun pic acheteur marqué aujourd'hui.")
+        st.write("Aucune action leader en accélération aujourd'hui.")
+
+with tab_guide:
+    st.markdown("""
+    * **FR 1j / FR 5j / FR 20j (Force Relative) :** Écart de performance entre le thème et son indice (**S&P 500** ou **STOXX 600**). Un chiffre positif signifie que le secteur bat le marché.
+    * **Réveil rapide :** `FR 20j` négatif mais `FR 5j` et `FR 1j` positifs ➔ l'argent revient sur un thème délaissé.
+    * **Flux (RVOL) :** Montant réel échangé aujourd'hui (en Millions/Milliards) et multiple par rapport à la moyenne des 20 derniers jours (`1.5x` = +50 % d'activité).
+    * **⚔️ Off/Déf :** Compare la consommation cyclique (`XLY`) à la consommation de base (`XLP`). Positif = appétit pour le risque ; Négatif = repli défensif.
+    """)
